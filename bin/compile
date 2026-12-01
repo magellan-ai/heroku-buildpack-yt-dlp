@@ -5,7 +5,12 @@ set -eu -o pipefail
 
 BUILD_DIR="$1"
 CACHE_DIR="$2"
+ENV_DIR="${3:-}"
 BUILDPACK_NAME=yt-dlp
+RELEASES="https://github.com/yt-dlp/yt-dlp/releases"
+# The standalone x86-64 build, not the plain `yt-dlp` zipapp: the zipapp bundles none of
+# yt-dlp's optional dependencies, and an https:// proxy needs requests or curl_cffi.
+ASSET=yt-dlp_linux
 
 function indent() {
   c='s/^/       /'
@@ -15,21 +20,48 @@ function indent() {
   esac
 }
 
-source="https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp"
+function fetch() {
+  curl --fail --silent --show-error --location --retry 3 "$@"
+}
+
+# Set the YT_DLP_VERSION config var (a release tag such as 2026.11.23) to pin a release.
+version=""
+if [ -n "$ENV_DIR" ] && [ -f "$ENV_DIR/YT_DLP_VERSION" ]; then
+  version="$(tr -d '[:space:]' < "$ENV_DIR/YT_DLP_VERSION")"
+fi
+
+if [ -z "$version" ]; then
+  # Resolve "latest" to a tag once, so the binary and its checksum come from the same release.
+  latest_url="$(fetch --head --output /dev/null --write-out '%{url_effective}' "$RELEASES/latest")"
+  version="${latest_url##*/}"
+  echo "Latest yt-dlp release is $version" | indent
+else
+  echo "Using pinned yt-dlp release $version (YT_DLP_VERSION)" | indent
+fi
+
+source="$RELEASES/download/$version"
 destination_path="$BUILD_DIR/vendor/yt-dlp"
 destination="$destination_path/yt-dlp"
 
-echo "Downloading latest version from $source" | indent
-mkdir -p $destination_path
-curl -s -L $source -o $destination
+echo "Downloading $source/$ASSET" | indent
+mkdir -p "$destination_path"
+fetch "$source/$ASSET" --output "$destination"
+
+echo "Verifying checksum" | indent
+expected="$(fetch "$source/SHA2-256SUMS" | awk -v asset="$ASSET" '$2 == asset { print $1 }')"
+actual="$(sha256sum "$destination" | cut -d' ' -f1)"
+if [ -z "$expected" ] || [ "$expected" != "$actual" ]; then
+  echo "Checksum mismatch for $ASSET $version: expected '${expected}', got '${actual}'" | indent
+  exit 1
+fi
 
 echo "Making yt-dlp executable" | indent
-chmod a+rx $destination
+chmod a+rx "$destination"
 
 echo "Adding to PATH variable" | indent
-mkdir -p $BUILD_DIR/.profile.d
-cat <<EOF > $BUILD_DIR/.profile.d/$BUILDPACK_NAME.sh
+mkdir -p "$BUILD_DIR/.profile.d"
+cat <<EOF > "$BUILD_DIR/.profile.d/$BUILDPACK_NAME.sh"
 export PATH="${destination_path//$BUILD_DIR//app}:${PATH//$BUILD_DIR//app}:\$PATH"
 EOF
 
-echo "yt-dlp installation complete!" | indent
+echo "yt-dlp $version installation complete!" | indent
